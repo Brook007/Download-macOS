@@ -1,91 +1,213 @@
-name: Generate macOS Installer
+name: Build macOS Installer ISO
+
+run-name: Build macOS ${{ inputs.macos_version }} ISO
 
 on:
   workflow_dispatch:
     inputs:
       macos_version:
-        type: choice
-        description: "macOS Version"
+        type: string
+        description: "精确版本号，例如 15.7.8"
         required: true
-        options:
-          - Tahoe v26.6
-          - Sequoia v15.7.8
-          - Sonoma v14.8.8
-          - Ventura v13.7.8
-          - Monterey v12.7.6
-      file:
-        type: choice
-        description: "File Type"
-        required: true
-        options:
-          - ISO
-          - DMG
-          - ZIP
+        default: "15.7.8"
 
-run-name: Generate macOS Installer - ${{ github.event.inputs.macos_version }} ${{ github.event.inputs.file }}
+permissions:
+  contents: read
 
-env:
-  installer_version: "" # Do not touch: Populated by extract-details (suppresses warnings)
-  installer_name: "" # Do not touch: Populated by extract-details (suppresses warnings)
-  file_ext: "" # Do not touch: Populated by extract-details (suppresses warnings)
+concurrency:
+  group: macos-iso-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: macos-latest
-    if: github.repository == 'Comp-Labs/Download-macOS'
+    # 固定 Intel Runner，避免 macos-latest 自动切换系统和架构
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+
+    env:
+      MACOS_VERSION: "${{ inputs.macos_version }}"
+      # 20GB 通常足够；如果 createinstallmedia 提示空间不足，改成 32g
+      IMAGE_SIZE: "20g"
+
     steps:
-      - uses: actions/checkout@v4
-      
-      # Setup
-      - name: Extract Version Details
-        id: extract-details
+      - name: Check requested macOS version
+        shell: bash
         run: |
-          string="${{ github.event.inputs.macos_version }}"
-          echo "installer_version=${string//*v/}" >> $GITHUB_ENV
-          echo "installer_name=${string// v*/}" >> $GITHUB_ENV
-          LOWER_EXT=$(echo "${{ github.event.inputs.file }}" | tr '[:upper:]' '[:lower:]')
-          echo "file_ext=$LOWER_EXT" >> $GITHUB_ENV
+          set -Eeuo pipefail
 
-      # Download Installer
-      - name: Download macOS Installer
+          if [[ ! "$MACOS_VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            echo "::error::版本号格式错误：$MACOS_VERSION"
+            exit 1
+          fi
+
+          sw_vers
+          uname -m
+          df -h /
+
+          catalog="$RUNNER_TEMP/full-installers.txt"
+          /usr/sbin/softwareupdate --list-full-installers 2>&1 | tee "$catalog"
+
+          if ! grep -Fq "Version: ${MACOS_VERSION}," "$catalog"; then
+            echo "::error::当前 Apple 更新目录没有 macOS ${MACOS_VERSION}。请从上面的列表选择精确版本。"
+            exit 1
+          fi
+
+      - name: Free disk space
+        shell: bash
         run: |
-          softwareupdate --fetch-full-installer --full-installer-version ${{ env.installer_version }}
+          set -Eeuo pipefail
 
-      # Generate Installer
-      - if: env.file_ext == 'dmg'
-        name: Generate macOS DMG Installer
+          echo "Disk space before cleanup:"
+          df -h /
+
+          # Runner 是临时虚拟机，本任务不需要 Xcode 和模拟器
+          sudo find /Applications \
+            -maxdepth 1 \
+            -name 'Xcode*.app' \
+            -exec rm -rf {} +
+
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator"
+
+          echo "Disk space after cleanup:"
+          df -h /
+
+          free_kb="$(df -Pk / | awk 'NR == 2 {print $4}')"
+          required_kb=$((45 * 1024 * 1024))
+
+          if (( free_kb < required_kb )); then
+            echo "::error::清理后可用空间仍少于 45GB，无法可靠地同时生成 DMG 和 ISO。"
+            exit 1
+          fi
+
+      - name: Download full macOS installer
+        shell: bash
         run: |
-          sudo hdiutil create -o /tmp/'${{ env.installer_name }}' -size 20480m -volname '${{ env.installer_name }}' -layout SPUD -fs HFS+J
-          sudo hdiutil attach /tmp/'${{ env.installer_name }}'.dmg -noverify -mountpoint /Volumes/'${{ env.installer_name }}'
-          sleep 10
-          sudo /Applications/'Install macOS ${{ env.installer_name }}'.app/Contents/Resources/createinstallmedia --volume /Volumes/'${{ env.installer_name }}' --nointeraction
-          hdiutil eject -force /Volumes/'Install macOS ${{ env.installer_name }}'
-          sudo mv /tmp/'${{ env.installer_name }}'.dmg ~/Desktop/'${{ env.installer_name }}'.dmg
+          set -Eeuo pipefail
 
-      - if: env.file_ext == 'iso'
-        name: Generate macOS ISO Installer
+          sudo /usr/sbin/softwareupdate \
+            --fetch-full-installer \
+            --full-installer-version "$MACOS_VERSION"
+
+          installer_app=""
+
+          for candidate in /Applications/Install\ macOS*.app; do
+            if [[ -d "$candidate" ]]; then
+              installer_app="$candidate"
+              break
+            fi
+          done
+
+          if [[ -z "$installer_app" ]]; then
+            echo "::error::softwareupdate 执行结束，但 /Applications 中没有找到完整安装器。"
+            exit 1
+          fi
+
+          createinstallmedia="$installer_app/Contents/Resources/createinstallmedia"
+
+          if [[ ! -x "$createinstallmedia" ]]; then
+            echo "::error::安装器不完整，找不到 createinstallmedia：$createinstallmedia"
+            exit 1
+          fi
+
+          echo "Installer: $installer_app"
+          du -sh "$installer_app"
+
+          printf 'INSTALLER_APP=%s\n' "$installer_app" >> "$GITHUB_ENV"
+
+      - name: Create bootable ISO
+        shell: bash
         run: |
-          sudo hdiutil create -o /tmp/'${{ env.installer_name }}' -size 20480m -volname '${{ env.installer_name }}' -layout SPUD -fs HFS+J
-          sudo hdiutil attach /tmp/'${{ env.installer_name }}'.dmg -noverify -mountpoint /Volumes/'${{ env.installer_name }}'
-          sleep 20
-          sudo /Applications/'Install macOS ${{ env.installer_name }}'.app/Contents/Resources/createinstallmedia --volume /Volumes/'${{ env.installer_name }}' --nointeraction
-          echo "Sleeping 100 to allow the installer to finish"
-          sleep 100
-          hdiutil eject -force /Volumes/'Install macOS ${{ env.installer_name }}'
-          hdiutil convert /tmp/'${{ env.installer_name }}'.dmg -format UDTO -o ~/Desktop/'${{ env.installer_name }}'
-          mv -v ~/Desktop/'${{ env.installer_name }}'.cdr ~/Desktop/'${{ env.installer_name }}'.iso
-          sudo rm -fv /tmp/'${{ env.installer_name }}'.dmg
+          set -Eeuo pipefail
 
-      - if: env.file_ext == 'zip'
-        name: Generate macOS ZIP Installer
-        run: |
-          cd /Applications
-          zip -r 'Install macOS ${{ env.installer_name }}.zip' 'Install macOS ${{ env.installer_name }}.app'
-          mv -v 'Install macOS ${{ env.installer_name }}.zip' ~/Desktop/'${{ env.installer_name }}.zip'
+          work_dir="$RUNNER_TEMP/macos-work"
+          output_dir="$RUNNER_TEMP/macos-output"
+          mount_point="$work_dir/volume"
+          image_base="$work_dir/installer"
+          dmg_path="$image_base.dmg"
+          iso_base="$output_dir/macos-$MACOS_VERSION"
+          iso_path="$iso_base.iso"
 
-      # Upload Installer
-      - name: Upload ${{ github.event.inputs.file }}
-        uses: actions/upload-artifact@v4
+          mkdir -p "$work_dir" "$output_dir" "$mount_point"
+
+          disk_device=""
+
+          cleanup() {
+            if [[ -n "$disk_device" ]]; then
+              hdiutil detach "$disk_device" -force || true
+            fi
+          }
+
+          trap cleanup EXIT
+
+          hdiutil create \
+            -o "$image_base" \
+            -size "$IMAGE_SIZE" \
+            -volname "macOS Installer" \
+            -layout SPUD \
+            -fs HFS+J
+
+          attach_output="$(
+            hdiutil attach "$dmg_path" \
+              -noverify \
+              -nobrowse \
+              -mountpoint "$mount_point"
+          )"
+
+          printf '%s\n' "$attach_output"
+
+          disk_device="$(
+            printf '%s\n' "$attach_output" |
+              awk '/^\/dev\/disk[0-9]+[[:space:]]/ {print $1; exit}'
+          )"
+
+          if [[ -z "$disk_device" ]]; then
+            echo "::error::无法确定已挂载镜像的磁盘设备。"
+            exit 1
+          fi
+
+          sudo "$INSTALLER_APP/Contents/Resources/createinstallmedia" \
+            --volume "$mount_point" \
+            --nointeraction
+
+          sync
+
+          if ! hdiutil detach "$disk_device"; then
+            sleep 10
+            hdiutil detach "$disk_device" -force
+          fi
+
+          disk_device=""
+
+          # 写入完成后不再需要安装器，先删除以释放转换 ISO 所需空间
+          sudo rm -rf "$INSTALLER_APP"
+
+          hdiutil convert "$dmg_path" \
+            -format UDTO \
+            -o "$iso_base"
+
+          mv "$iso_base.cdr" "$iso_path"
+          rm -f "$dmg_path"
+
+          test -s "$iso_path"
+
+          (
+            cd "$output_dir"
+            shasum -a 256 "$(basename "$iso_path")" \
+              > "$(basename "$iso_path").sha256"
+          )
+
+          ls -lh "$output_dir"
+          cat "$iso_path.sha256"
+          df -h /
+
+      - name: Upload ISO
+        uses: actions/upload-artifact@v7
         with:
-          name: macOS ${{ env.installer_name }}
-          path: "~/Desktop/${{ env.installer_name }}.${{ env.file_ext }}"
+          name: macOS-${{ inputs.macos_version }}-ISO
+          path: |
+            ${{ runner.temp }}/macos-output/macos-${{ inputs.macos_version }}.iso
+            ${{ runner.temp }}/macos-output/macos-${{ inputs.macos_version }}.iso.sha256
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
